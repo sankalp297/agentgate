@@ -1,7 +1,8 @@
 import json, os, re, secrets, subprocess, uuid
 from datetime import datetime, timezone
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 app = FastAPI(title="AgentGate")
 TOKEN = os.environ["APPROVER_TOKEN"]  # only the human knows this
@@ -28,9 +29,9 @@ pending = {}
 slack = None
 
 class Action(BaseModel):
-    action: str
-    namespace: str = "shop"
-    target: str = "payment"
+    action: str = Field(max_length=64)
+    namespace: str = Field("shop", max_length=64)
+    target: str = Field("payment", max_length=64)
 
 def audit(decision, req, **extra):
     row = {"time": datetime.now(timezone.utc).isoformat(), "decision": decision,
@@ -56,6 +57,19 @@ def is_stuck(req):
         return False
     out = r.stdout + r.stderr
     return "Waiting for deployment" in out or "exceeded its progress deadline" in out
+
+@app.get("/")
+def dashboard():
+    return FileResponse("dashboard.html")
+
+@app.get("/state")
+def state():
+    try:
+        with open("audit.jsonl") as f:
+            rows = [json.loads(line) for line in f.readlines()[-200:]]
+    except FileNotFoundError:
+        rows = []
+    return {"rows": rows, "pending": [{"id": i, **r.model_dump()} for i, r in list(pending.items())]}
 
 @app.post("/actions")
 def request_action(req: Action):

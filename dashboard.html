@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentGate</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#1c2321;--dim:#5f6b66;--line:#dde1dc;--ok:#1d7a4c;--wait:#9a6200;--stop:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#141917;--card:#1d2421;--ink:#e8ece9;--dim:#9aa7a1;--line:#2f3834;--ok:#5fc892;--wait:#e9b04a;--stop:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:960px;margin:auto;padding:28px 18px}
+header{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+h1{font-size:24px;margin:0}h2{font-size:17px;margin:28px 0 8px}
+#live{color:var(--dim);font-size:14px}
+.nums{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin-top:20px}
+.num{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px}
+.num b{display:block;font-size:30px;line-height:1.2}.num span{color:var(--dim);font-size:14px}
+.box{background:var(--card);border:1px solid var(--line);border-radius:8px;overflow-x:auto}
+.box p{margin:0;padding:14px;color:var(--dim)}
+table{width:100%;border-collapse:collapse}
+td,th{padding:9px 14px;text-align:left;white-space:nowrap}
+th{font-size:14px;color:var(--dim);font-weight:500}tr+tr td,tbody td{border-top:1px solid var(--line)}
+td:first-child{font-variant-numeric:tabular-nums;color:var(--dim)}
+.ok{color:var(--ok)}.wait{color:var(--wait)}.stop{color:var(--stop)}td.ok,td.wait,td.stop{font-weight:600}
+</style>
+<main>
+<header><h1>AgentGate</h1><span id="live">Connecting</span></header>
+<section class="nums" id="nums"></section>
+<h2>Waiting for a human</h2><div class="box" id="waiting"></div>
+<h2>Every decision, newest first</h2>
+<div class="box"><table><thead><tr><th>Time<th>Decision<th>Action<th>Target<th>Details</tr></thead><tbody id="rows"></tbody></table></div>
+</main>
+<script>
+const STOP = ["blocked", "refused", "rejected", "expired"];
+const kind = r => STOP.includes(r.decision) || r.ok === false ? "stop" : r.decision === "pending" ? "wait" : "ok";
+const $ = id => document.getElementById(id);
+// textContent only: a hacked agent controls some of this text
+const el = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text ?? ""; if (cls) e.className = cls; return e; };
+function approvalTime(rows) {
+  const asked = {}, waits = [];
+  for (const r of rows) {
+    if (r.decision === "pending") asked[r.id] = new Date(r.time);
+    if (r.decision === "approved" && asked[r.id]) waits.push((new Date(r.time) - asked[r.id]) / 1000);
+  }
+  waits.sort((a, b) => a - b);
+  return waits.length ? Math.round(waits[Math.floor(waits.length / 2)]) + "s" : "-";
+}
+async function tick() {
+  try {
+    const { rows, pending } = await (await fetch("/state", { signal: AbortSignal.timeout(5000) })).json();
+    const count = f => rows.filter(f).length;
+    $("nums").replaceChildren(...[
+      ["Allowed", count(r => r.decision === "allowed"), "ok"],
+      ["Stopped", count(r => STOP.includes(r.decision)), "stop"],
+      ["Waiting now", pending.length, "wait"],
+      ["Fixes executed", count(r => r.decision === "executed" && r.ok), "ok"],
+      ["Typical approval", approvalTime(rows), ""],
+    ].map(([name, value, cls]) => { const d = el("div", "", "num"); d.append(el("b", value, cls), el("span", name)); return d; }));
+    $("waiting").replaceChildren(...(pending.length
+      ? pending.map(p => el("p", `${p.action} on ${p.namespace}/${p.target}, request ${p.id}. Approve it in Slack.`, "wait"))
+      : [el("p", "Nothing is waiting.")]));
+    $("rows").replaceChildren(...rows.slice().reverse().map(r => {
+      const tr = document.createElement("tr");
+      tr.append(el("td", new Date(r.time).toLocaleTimeString()), el("td", r.decision, kind(r)), el("td", r.action),
+        el("td", `${r.namespace}/${r.target}`), el("td", [r.reason, r.by && "by " + r.by, r.ok === false && "failed", r.id].filter(Boolean).join(", ")));
+      return tr;
+    }));
+    $("live").textContent = "Live";
+  } catch { $("live").textContent = "Gateway is offline"; }
+  setTimeout(tick, 2000);
+}
+tick();
+</script>
+</html>
