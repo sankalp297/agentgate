@@ -1,0 +1,33 @@
+name: attack-tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  attack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      APPROVER_TOKEN: ci-only-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Create cluster and app
+        run: |
+          curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 bash
+          k3d cluster create agentgate --k3s-arg "--disable=traefik@server:0" --wait
+          kubectl create namespace shop
+          kubectl create deployment payment --image=nginx:alpine -n shop
+          kubectl rollout status deployment/payment -n shop --timeout=120s
+          bash setup_gate.sh
+      - name: Attack the gate
+        run: |
+          KUBECONFIG=$PWD/gate.kubeconfig uvicorn gateway:app --port 8000 > gateway.log 2>&1 &
+          curl -s -o /dev/null --retry 15 --retry-delay 1 --retry-connrefused localhost:8000/docs
+          python attack_test.py
+          python rollback_test.py
+      - name: Show logs on failure
+        if: failure()
+        run: cat gateway.log audit.jsonl || true

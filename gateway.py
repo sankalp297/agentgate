@@ -1,0 +1,99 @@
+import json, os, re, secrets, subprocess, uuid
+from datetime import datetime, timezone
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+
+app = FastAPI(title="AgentGate")
+TOKEN = os.environ["APPROVER_TOKEN"]  # only the human knows this
+NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+NAMESPACES = {"shop"}
+
+# The rules. Anything not listed here is blocked.
+POLICY = {
+    "get_pods": "allow",
+    "get_deployment": "allow",
+    "get_events": "allow",
+    "get_logs": "allow",
+    "rollback": "approve",
+    "delete_namespace": "block",
+}
+COMMANDS = {
+    "get_deployment": lambda ns, t: ["get", "deployment", t, "-n", ns, "-o", "wide"],
+    "get_pods": lambda ns, t: ["get", "pods", "-n", ns],
+    "get_events": lambda ns, t: ["get", "events", "-n", ns, "--field-selector=type=Warning", "--sort-by=.lastTimestamp"],
+    "get_logs": lambda ns, t: ["logs", f"deployment/{t}", "-n", ns, "--tail=50"],
+    "rollback": lambda ns, t: ["rollout", "undo", f"deployment/{t}", "-n", ns],
+}
+pending = {}
+
+class Action(BaseModel):
+    action: str
+    namespace: str = "shop"
+    target: str = "payment"
+
+def audit(decision, req, **extra):
+    row = {"time": datetime.now(timezone.utc).isoformat(), "decision": decision,
+           **req.model_dump(), **extra}
+    with open("audit.jsonl", "a") as f:
+        f.write(json.dumps(row) + "\n")
+
+def run(req):
+    cmd = ["kubectl", *COMMANDS[req.action](req.namespace, req.target)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "output": "kubectl timed out"}
+    return {"ok": r.returncode == 0, "output": r.stdout + r.stderr}
+
+def is_stuck(req):
+    """True only if the rollout is unfinished right now."""
+    try:
+        r = subprocess.run(["kubectl", "rollout", "status", f"deployment/{req.target}",
+                            "-n", req.namespace, "--watch=false"],
+                           capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False
+    out = r.stdout + r.stderr
+    return "Waiting for deployment" in out or "exceeded its progress deadline" in out
+
+@app.post("/actions")
+def request_action(req: Action):
+    rule = POLICY.get(req.action, "block")
+    if req.namespace not in NAMESPACES or not NAME.fullmatch(req.target):
+        rule = "block"
+    if rule == "block":
+        audit("blocked", req)
+        raise HTTPException(403, "Blocked by AgentGate policy")
+    if rule == "approve":
+        for rid, waiting in pending.items():
+            if waiting == req:
+                return {"decision": "pending", "id": rid, "note": "already waiting for a human"}
+        if req.action == "rollback" and not is_stuck(req):
+            audit("refused", req, reason="no stuck rollout")
+            raise HTTPException(409, "Refused: no stuck rollout, so nothing to roll back")
+        rid = uuid.uuid4().hex[:8]
+        pending[rid] = req
+        audit("pending", req, id=rid)
+        return {"decision": "pending", "id": rid}
+    audit("allowed", req)
+    return {"decision": "allowed", **run(req)}
+
+@app.post("/approvals/{rid}/{answer}")
+def decide(rid: str, answer: str, x_approver_token: str = Header("")):
+    if not secrets.compare_digest(x_approver_token.encode(), TOKEN.encode()):
+        raise HTTPException(401, "Wrong approver token")
+    if answer not in ("approve", "reject"):
+        raise HTTPException(400, "Use approve or reject")
+    req = pending.pop(rid, None)
+    if req is None:
+        raise HTTPException(404, "No such pending request")
+    if answer == "reject":
+        audit("rejected", req, id=rid)
+        return {"decision": "rejected"}
+    if req.action == "rollback" and not is_stuck(req):
+        audit("expired", req, id=rid, reason="no stuck rollout")
+        raise HTTPException(409, "Not run: the rollout is no longer stuck")
+    audit("approved", req, id=rid)
+    result = run(req)
+    audit("executed", req, id=rid, ok=result["ok"])
+    return {"decision": "approved", **result}
